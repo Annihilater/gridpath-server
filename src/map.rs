@@ -262,19 +262,63 @@ impl MapGrid {
         self.cells.len().saturating_sub(self.walkable_cells)
     }
 
-    /// Build a clean high-contrast RGBA8 visualization buffer for UI canvas display.
-    /// Walkable cells render light slate; obstacles render deep charcoal; terrain weights tint softly.
+    /// Build a Catppuccin Mocha harmonized RGBA8 visualization buffer for UI canvas display.
+    /// Obstacles render Mantle (#181825); walkable cells render Surface0 (#313244) with a subtle
+    /// Surface2 (#585b70) 1px contour along obstacles and a faint 64px grid; terrain weights tint Peach.
     pub fn to_rgba_preview(&self) -> Vec<u8> {
+        let w = self.width as usize;
+        let h = self.height as usize;
         let mut rgba = Vec::with_capacity(self.cells.len() * 4);
-        for &cell in &self.cells {
-            if cell == OBSTACLE_CELL {
-                rgba.extend_from_slice(&[20, 24, 31, 255]);
-            } else if cell == WALKABLE_CELL {
-                rgba.extend_from_slice(&[232, 237, 243, 255]);
-            } else {
-                // Non-zero walkable elevation / cost cell
-                let shade = 225u8.saturating_sub(cell / 2);
-                rgba.extend_from_slice(&[shade, 215, 175, 255]);
+
+        for y in 0..h {
+            let row = y * w;
+            let on_grid_y = (y & 63) == 0;
+            for x in 0..w {
+                let idx = row + x;
+                let cell = self.cells[idx];
+                if cell == OBSTACLE_CELL {
+                    // Catppuccin Mocha Mantle (#181825)
+                    rgba.extend_from_slice(&[24, 24, 37, 255]);
+                    continue;
+                }
+
+                let is_edge = x == 0
+                    || y == 0
+                    || x + 1 == w
+                    || y + 1 == h
+                    || self.cells[idx - 1] == OBSTACLE_CELL
+                    || self.cells[idx + 1] == OBSTACLE_CELL
+                    || self.cells[idx - w] == OBSTACLE_CELL
+                    || self.cells[idx + w] == OBSTACLE_CELL;
+
+                if cell == WALKABLE_CELL {
+                    if is_edge {
+                        // Catppuccin Mocha Surface2 (#585b70)
+                        rgba.extend_from_slice(&[88, 91, 112, 255]);
+                    } else if on_grid_y || (x & 63) == 0 {
+                        // Subtle 64px grid line between Surface0 and Surface1
+                        rgba.extend_from_slice(&[59, 61, 82, 255]);
+                    } else {
+                        // Catppuccin Mocha Surface0 (#313244)
+                        rgba.extend_from_slice(&[49, 50, 68, 255]);
+                    }
+                } else {
+                    // Non-zero walkable elevation / terrain cost cell: soft blend from Surface0 toward Peach (#fab387)
+                    let t = u16::from(cell);
+                    let r = (58 + (t * 124) / 254).min(255) as u8;
+                    let g = (58 + (t * 80) / 254).min(255) as u8;
+                    let b = (76 + (t * 32) / 254).min(255) as u8;
+                    if is_edge {
+                        rgba.extend_from_slice(&[
+                            r.saturating_add(24),
+                            g.saturating_add(20),
+                            b.saturating_add(16),
+                            255,
+                        ]);
+                    } else {
+                        rgba.extend_from_slice(&[r, g, b, 255]);
+                    }
+                }
             }
         }
         rgba
