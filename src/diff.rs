@@ -338,10 +338,7 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
 
 fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    loop {
-        let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") {
         let size_hex = String::from_utf8_lossy(&data[..crlf]);
         let size_token = size_hex.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_token, 16)

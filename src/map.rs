@@ -63,6 +63,8 @@ pub struct MapGrid {
     pub source_name: String,
     pub layer_id: Option<u32>,
     walkable_cells: usize,
+    /// Tight inclusive bounding box `(min_x, min_y, max_x, max_y)` of all walkable cells.
+    walkable_bounds: Option<(u32, u32, u32, u32)>,
 }
 
 impl MapGrid {
@@ -95,7 +97,36 @@ impl MapGrid {
                 len: cells.len(),
             });
         }
-        let walkable_cells = cells.iter().filter(|&&v| v != OBSTACLE_CELL).count();
+        let w = width as usize;
+        let h = height as usize;
+        let mut walkable_cells = 0usize;
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                if cells[row + x] != OBSTACLE_CELL {
+                    walkable_cells += 1;
+                    let xu = x as u32;
+                    let yu = y as u32;
+                    if xu < min_x {
+                        min_x = xu;
+                    }
+                    if xu > max_x {
+                        max_x = xu;
+                    }
+                    if yu < min_y {
+                        min_y = yu;
+                    }
+                    if yu > max_y {
+                        max_y = yu;
+                    }
+                }
+            }
+        }
+        let walkable_bounds = (walkable_cells > 0).then_some((min_x, min_y, max_x, max_y));
         Ok(Self {
             width,
             height,
@@ -103,6 +134,7 @@ impl MapGrid {
             source_name,
             layer_id,
             walkable_cells,
+            walkable_bounds,
         })
     }
 
@@ -125,7 +157,8 @@ impl MapGrid {
         let raw = img.as_raw();
         let total = (width as usize) * (height as usize);
         let mut cells = Vec::with_capacity(total);
-        for rgb in raw.chunks_exact(3) {
+        let (rgb_chunks, _) = raw.as_chunks::<3>();
+        for rgb in rgb_chunks {
             let is_black = rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0;
             cells.push(if is_black {
                 OBSTACLE_CELL
@@ -262,9 +295,16 @@ impl MapGrid {
         self.cells.len().saturating_sub(self.walkable_cells)
     }
 
+    /// Tight inclusive bounding box `(min_x, min_y, max_x, max_y)` of walkable cells, if any.
+    #[inline]
+    pub fn walkable_bounds(&self) -> Option<(u32, u32, u32, u32)> {
+        self.walkable_bounds
+    }
+
     /// Build a Catppuccin Mocha harmonized RGBA8 visualization buffer for UI canvas display.
-    /// Obstacles render Mantle (#181825); walkable cells render Surface0 (#313244) with a subtle
-    /// Surface2 (#585b70) 1px contour along obstacles and a faint 64px grid; terrain weights tint Peach.
+    /// Exterior obstacle void outside each row's walkable span renders transparent so the canvas
+    /// blueprint backdrop shows through seamlessly; interior obstacles render solid Crust (#11111b);
+    /// walkable cells render Surface0 (#313244) with a Surface2 (#585b70) 1px contour and 64px grid.
     pub fn to_rgba_preview(&self) -> Vec<u8> {
         let w = self.width as usize;
         let h = self.height as usize;
@@ -272,13 +312,27 @@ impl MapGrid {
 
         for y in 0..h {
             let row = y * w;
+            let row_slice = &self.cells[row..row + w];
+            let first_walk = row_slice.iter().position(|&c| c != OBSTACLE_CELL);
+            let last_walk = row_slice.iter().rposition(|&c| c != OBSTACLE_CELL);
             let on_grid_y = (y & 63) == 0;
+
+            let (Some(min_wx), Some(max_wx)) = (first_walk, last_walk) else {
+                // Entire row is exterior obstacle void: keep transparent for seamless canvas framing
+                rgba.resize(rgba.len() + w * 4, 0);
+                continue;
+            };
+
             for x in 0..w {
                 let idx = row + x;
                 let cell = self.cells[idx];
                 if cell == OBSTACLE_CELL {
-                    // Catppuccin Mocha Mantle (#181825)
-                    rgba.extend_from_slice(&[24, 24, 37, 255]);
+                    if x < min_wx || x > max_wx {
+                        rgba.extend_from_slice(&[0, 0, 0, 0]);
+                    } else {
+                        // Interior obstacle / maze wall: Catppuccin Mocha Crust (#11111b)
+                        rgba.extend_from_slice(&[17, 17, 27, 255]);
+                    }
                     continue;
                 }
 
