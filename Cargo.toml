@@ -1,0 +1,36 @@
+[package]
+name = "gridpath-server"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform A* grid pathfinding HTTP server and desktop visual debugger"
+repository = "https://github.com/Annihilater/gridpath-server"
+
+[[bin]]
+name = "gridpath-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "gridpath-headless"
+path = "src/bin/headless.rs"
+
+[[bin]]
+name = "gridpath-diff"
+path = "src/bin/diff_verify.rs"
+
+[dependencies]
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = "0.31"
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros", "io-util"] }
+toml = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

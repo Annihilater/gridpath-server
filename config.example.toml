@@ -1,0 +1,10 @@
+# Copy to `config.toml` for local overrides (`config.toml` is gitignored).
+
+bind_addr = "0.0.0.0"
+port = 8080
+map_dir = "./maps"
+heuristic = "manhattan"
+early_stop_steps = 50
+capture_enabled = false
+capture_path = "capture.jsonl"
+sync_canvas_with_http = true

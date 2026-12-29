@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name when triggered manually (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_name: windows-x64
+            ext: ".exe"
+            archive_type: zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact_name: macos-arm64
+            ext: ""
+            archive_type: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact_name: macos-x64
+            ext: ""
+            archive_type: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust target (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests on native host targets
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --release --locked --target ${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package zip (Windows)
+        if: matrix.archive_type == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $pkg = "gridpath-server-$tag-${{ matrix.artifact_name }}"
+          New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/gridpath-server.exe" "dist/$pkg/"
+          Copy-Item "target/${{ matrix.target }}/release/gridpath-headless.exe" "dist/$pkg/"
+          Copy-Item "target/${{ matrix.target }}/release/gridpath-diff.exe" "dist/$pkg/"
+          Copy-Item "README.md" "dist/$pkg/"
+          Compress-Archive -Path "dist/$pkg/*" -DestinationPath "dist/$pkg.zip" -Force
+
+      - name: Package tar.gz (macOS)
+        if: matrix.archive_type == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          PKG="gridpath-server-${TAG}-${{ matrix.artifact_name }}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${{ matrix.target }}/release/gridpath-server" "dist/${PKG}/"
+          cp "target/${{ matrix.target }}/release/gridpath-headless" "dist/${PKG}/"
+          cp "target/${{ matrix.target }}/release/gridpath-diff" "dist/${PKG}/"
+          cp README.md "dist/${PKG}/"
+          chmod +x "dist/${PKG}/gridpath-server" "dist/${PKG}/gridpath-headless" "dist/${PKG}/gridpath-diff"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+
+      - name: Upload build archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact_name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "GridPath Server ${{ steps.meta.outputs.tag }}"
+          generate_release_notes: true
+          files: release-assets/*

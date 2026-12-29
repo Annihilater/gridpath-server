@@ -1,0 +1,42 @@
+# Rust build artifacts
+/target/
+
+# Local-only reference binaries, reverse-engineering notes, and private assets
+/local_ref/
+/local/
+/private/
+/secrets/
+/maps/
+
+# Local runtime configs, environment secrets, keys, and captures
+config.toml
+*.local.toml
+.env
+.env.*
+*.ini
+*.cfg
+*.key
+*.pem
+*.p12
+*.pfx
+*.secret
+*.jsonl
+
+# Binary / legacy reference files and raw map assets
+*.exe
+*.dll
+*.ec
+*.bak
+*.e
+*.bmp
+*.BMP
+*.dat
+*.cmap
+*.amap
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
