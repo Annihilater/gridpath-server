@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +11,7 @@ use eframe::egui::{
 use crate::astar::{
     AStarScratch, CandidateEval, HeuristicMode, PathResult, SearchOptions, find_path,
 };
-use crate::config::AppConfig;
+use crate::config::{AppConfig, detect_config_path, resolve_runtime_path};
 use crate::diff::{DiffReport, generate_diff_cases, run_diff_suite};
 use crate::map::{MapGrid, MapStore, Point};
 use crate::server::{ServerController, SharedServerState, format_eval_summary};
@@ -30,7 +30,6 @@ const BORDER_SUBTLE: Color32 = Color32::from_rgb(49, 50, 68); // Surface0 #31324
 const BORDER_INPUT: Color32 = Color32::from_rgb(69, 71, 90); // Surface1 #45475a
 const BORDER_HOVER: Color32 = Color32::from_rgb(88, 91, 112); // Surface2 #585b70
 const CANVAS_DOT: Color32 = Color32::from_rgb(38, 39, 56); // Soft dot between Base & Surface0
-const MAP_FRAME_STROKE: Color32 = Color32::from_rgb(69, 71, 90); // Surface1 #45475a
 
 // Soothing text hierarchy (zero harsh pure white)
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(205, 214, 244); // Text     #cdd6f4
@@ -62,6 +61,14 @@ enum NoticeTone {
     Success,
     Warning,
     Error,
+}
+
+struct TestOutput {
+    winner: String,
+    elapsed_ms: f64,
+    detail: String,
+    ok: bool,
+    error: Option<String>,
 }
 
 enum DiffTaskState {
@@ -105,7 +112,7 @@ pub struct PathfinderApp {
 
     // Quick legacy protocol tester
     test_payload: String,
-    test_output: Option<(String, bool)>,
+    test_output: Option<TestOutput>,
 
     // Bottom log panel
     show_logs: bool,
@@ -122,7 +129,7 @@ impl PathfinderApp {
         install_system_cjk_font(&cc.egui_ctx);
         apply_studio_theme(&cc.egui_ctx);
 
-        let config_path = PathBuf::from("config.toml");
+        let config_path = detect_config_path();
         let config = AppConfig::load_or_default(&config_path);
         let map_dir = PathBuf::from(&config.map_dir);
         let store = MapStore::load_directory(&map_dir);
@@ -140,11 +147,12 @@ impl PathfinderApp {
             early_stop_steps: config.early_stop_steps,
             ..SearchOptions::default()
         };
+        let capture_path = resolve_runtime_path(&config.capture_path, &config_path);
         let state = SharedServerState::new(
             store,
             opts,
             config.capture_enabled,
-            PathBuf::from(&config.capture_path),
+            capture_path,
             config.sync_canvas_with_http,
         );
         let controller = ServerController::new(runtime.clone(), state);
@@ -348,6 +356,38 @@ impl PathfinderApp {
         );
     }
 
+    fn fill_payload_from_canvas(&mut self) {
+        let layer = self.active_layer.unwrap_or(1);
+        match (self.start_point, self.end_point) {
+            (Some(s), Some(e)) => {
+                self.test_payload = format!("AA-{layer}-{}-{}-{},{}", s.x, s.y, e.x, e.y);
+                self.set_notice(format!("已填入层 T{layer} 当前起终点"), NoticeTone::Neutral);
+            }
+            (Some(s), None) => {
+                let existing_targets = self
+                    .test_payload
+                    .trim()
+                    .splitn(5, '-')
+                    .nth(4)
+                    .filter(|t| !t.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{},{}", s.x + 60, s.y));
+                self.test_payload = format!("AA-{layer}-{}-{}-{existing_targets}", s.x, s.y);
+                self.set_notice(format!("已填入层 T{layer} 当前起点"), NoticeTone::Neutral);
+            }
+            (None, _) => {
+                let parts: Vec<&str> = self.test_payload.trim().splitn(5, '-').collect();
+                if parts.len() == 5 && parts[0].eq_ignore_ascii_case("AA") {
+                    self.test_payload =
+                        format!("AA-{layer}-{}-{}-{}", parts[2], parts[3], parts[4]);
+                } else {
+                    self.test_payload = format!("AA-{layer}-700-540-1200,540|760,540|10,10");
+                }
+                self.set_notice(format!("已同步测试层号为 T{layer}"), NoticeTone::Neutral);
+            }
+        }
+    }
+
     fn start_or_stop_server(&mut self) {
         if self.controller.is_running() {
             self.controller.stop();
@@ -436,7 +476,10 @@ impl PathfinderApp {
                                     ui.add_enabled_ui(!is_running, |ui| {
                                         ui.add_sized(
                                             Vec2::new(addr_w, 28.0),
-                                            styled_singleline(&mut self.config.bind_addr, addr_w),
+                                            styled_singleline(
+                                                &mut self.config.bind_addr,
+                                                f32::INFINITY,
+                                            ),
                                         );
                                     });
                                 });
@@ -449,7 +492,7 @@ impl PathfinderApp {
                                     ui.add_enabled_ui(!is_running, |ui| {
                                         ui.add_sized(
                                             Vec2::new(port_w, 28.0),
-                                            styled_singleline(&mut self.port_input, port_w),
+                                            styled_singleline(&mut self.port_input, f32::INFINITY),
                                         );
                                     });
                                 });
@@ -518,14 +561,18 @@ impl PathfinderApp {
                                             },
                                         );
                                     });
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "总请求 {total} · 成功 {ok} · 异常 {err}"
-                                        ))
-                                        .size(11.0)
-                                        .color(TEXT_MUTED),
-                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 12.0;
+                                        stat_pair(ui, "请求", total, TEXT_PRIMARY);
+                                        stat_pair(ui, "成功", ok, GREEN);
+                                        stat_pair(
+                                            ui,
+                                            "异常",
+                                            err,
+                                            if err > 0 { AMBER } else { TEXT_MUTED },
+                                        );
+                                    });
                                 });
                             }
 
@@ -605,7 +652,7 @@ impl PathfinderApp {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let resp = ui.add_sized(
                                     Vec2::new(input_w, 28.0),
-                                    styled_singleline(&mut self.config.map_dir, input_w),
+                                    styled_singleline(&mut self.config.map_dir, f32::INFINITY),
                                 );
                                 if resp.hovered() && !self.config.map_dir.is_empty() {
                                     resp.on_hover_text(&self.config.map_dir);
@@ -744,19 +791,24 @@ impl PathfinderApp {
                                     if toggle_switch(ui, &mut self.early_stop_enabled).changed() {
                                         changed = true;
                                     }
-                                    ui.add_space(4.0);
-                                    if ui
-                                        .add_enabled(
-                                            self.early_stop_enabled,
-                                            styled_singleline(
-                                                &mut self.early_stop_limit_input,
-                                                52.0,
-                                            ),
-                                        )
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
+                                    ui.add_space(6.0);
+                                    ui.add_enabled_ui(self.early_stop_enabled, |ui| {
+                                        if ui
+                                            .add_sized(
+                                                Vec2::new(56.0, 24.0),
+                                                egui::TextEdit::singleline(
+                                                    &mut self.early_stop_limit_input,
+                                                )
+                                                .desired_width(f32::INFINITY)
+                                                .horizontal_align(Align::Center)
+                                                .vertical_align(Align::Center)
+                                                .margin(Margin::symmetric(6, 2)),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    });
                                 });
                             });
                             if changed {
@@ -782,10 +834,14 @@ impl PathfinderApp {
                                 "录制原始请求 (JSONL)",
                                 &mut self.config.capture_enabled,
                             ) {
-                                self.controller.state().capture.set_enabled(
-                                    self.config.capture_enabled,
-                                    Some(PathBuf::from(&self.config.capture_path)),
+                                let resolved = resolve_runtime_path(
+                                    &self.config.capture_path,
+                                    &self.config_path,
                                 );
+                                self.controller
+                                    .state()
+                                    .capture
+                                    .set_enabled(self.config.capture_enabled, Some(resolved));
                             }
 
                             if self.config.capture_enabled {
@@ -823,6 +879,10 @@ impl PathfinderApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ghost_action(ui, "差分对拍").clicked() {
                                         self.show_diff_window = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    if ghost_action(ui, "填入当前").clicked() {
+                                        self.fill_payload_from_canvas();
                                     }
                                 });
                             });
@@ -869,13 +929,28 @@ impl PathfinderApp {
                                             .clone()
                                             .unwrap_or_else(|| "(无可达目标)".to_string());
                                         let detail = format_eval_summary(&sel.evaluations);
-                                        self.test_output = Some((
+                                        self.test_output = Some(TestOutput {
+                                            winner: winner.clone(),
+                                            elapsed_ms: (sel.total_elapsed_us as f64) / 1000.0,
+                                            detail,
+                                            ok: found,
+                                            error: None,
+                                        });
+                                        self.controller.state().push_log(
+                                            "本地测试".to_string(),
+                                            "LOCAL AA".to_string(),
+                                            Some(layer),
                                             format!(
-                                                "返回 {winner}  ·  {:.2} ms\n{detail}",
-                                                (sel.total_elapsed_us as f64) / 1000.0
+                                                "起点({},{}) / {}候选",
+                                                start.x,
+                                                start.y,
+                                                sel.evaluations.len()
                                             ),
+                                            winner.clone(),
+                                            sel.winner_steps,
+                                            sel.total_elapsed_us,
                                             found,
-                                        ));
+                                        );
                                         self.candidate_evals = sel.evaluations;
                                         self.last_path = sel.winner_path.map(|path| {
                                             let steps = path.len().saturating_sub(1);
@@ -897,7 +972,23 @@ impl PathfinderApp {
                                         );
                                     }
                                     Err(err) => {
-                                        self.test_output = Some((format!("错误: {err}"), false));
+                                        self.controller.state().push_log(
+                                            "本地测试".to_string(),
+                                            "LOCAL AA".to_string(),
+                                            None,
+                                            format!("解析失败: {err}"),
+                                            String::new(),
+                                            None,
+                                            0,
+                                            false,
+                                        );
+                                        self.test_output = Some(TestOutput {
+                                            winner: String::new(),
+                                            elapsed_ms: 0.0,
+                                            detail: String::new(),
+                                            ok: false,
+                                            error: Some(err.clone()),
+                                        });
                                         self.set_notice(
                                             format!("测试失败: {err}"),
                                             NoticeTone::Error,
@@ -906,15 +997,49 @@ impl PathfinderApp {
                                 }
                             }
 
-                            if let Some((out, ok)) = &self.test_output {
+                            if let Some(out) = &self.test_output {
                                 ui.add_space(8.0);
                                 recessed_box(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(out)
-                                            .size(11.5)
-                                            .color(if *ok { PATH_CORE } else { AMBER })
-                                            .monospace(),
-                                    );
+                                    if let Some(err) = &out.error {
+                                        ui.label(
+                                            RichText::new(format!("错误：{err}"))
+                                                .size(11.5)
+                                                .color(RED_SOFT_TEXT),
+                                        );
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("返回").size(11.5).color(TEXT_MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(&out.winner)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(if out.ok { PATH_CORE } else { AMBER }),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{:.2} ms",
+                                                            out.elapsed_ms
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(TEXT_MUTED),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        if !out.detail.is_empty() {
+                                            ui.add_space(3.0);
+                                            ui.label(
+                                                RichText::new(&out.detail)
+                                                    .size(11.5)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        }
+                                    }
                                 });
                             }
                         });
@@ -991,20 +1116,23 @@ impl PathfinderApp {
                                     egui::Frame::default()
                                         .fill(row_bg)
                                         .corner_radius(CornerRadius::same(4))
-                                        .inner_margin(Margin::symmetric(6, 3))
+                                        .inner_margin(Margin::symmetric(8, 4))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 7.0;
                                                 let dot_color =
                                                     if entry.ok { GREEN } else { AMBER };
-                                                ui.label(
-                                                    RichText::new("●").color(dot_color).size(9.0),
-                                                );
+                                                status_dot(ui, dot_color, 3.2);
                                                 ui.label(
                                                     RichText::new(&entry.timestamp)
-                                                        .monospace()
                                                         .size(11.5)
                                                         .color(TEXT_MUTED),
                                                 );
+                                                if entry.remote_addr == "本地测试" {
+                                                    subtle_chip(ui, "本地", TEXT_SECONDARY, BG_BTN);
+                                                } else {
+                                                    subtle_chip(ui, "HTTP", PATH_CORE, ACCENT_SOFT);
+                                                }
                                                 if let Some(layer) = entry.layer {
                                                     subtle_chip(
                                                         ui,
@@ -1015,7 +1143,6 @@ impl PathfinderApp {
                                                 }
                                                 ui.label(
                                                     RichText::new(&entry.summary)
-                                                        .monospace()
                                                         .size(11.5)
                                                         .color(TEXT_SECONDARY),
                                                 );
@@ -1027,7 +1154,6 @@ impl PathfinderApp {
                                                     );
                                                     ui.label(
                                                         RichText::new(&entry.response)
-                                                            .monospace()
                                                             .strong()
                                                             .size(11.5)
                                                             .color(if entry.ok {
@@ -1040,19 +1166,39 @@ impl PathfinderApp {
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
-                                                        let steps_text = entry
-                                                            .steps
-                                                            .map(|s| format!("{s} 步 · "))
-                                                            .unwrap_or_default();
-                                                        ui.label(
-                                                            RichText::new(format!(
-                                                                "{steps_text}{:.2} ms",
-                                                                (entry.elapsed_us as f64) / 1000.0
-                                                            ))
-                                                            .monospace()
-                                                            .size(11.0)
-                                                            .color(TEXT_MUTED),
+                                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(62.0, 18.0),
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "{:.2} ms",
+                                                                        (entry.elapsed_us as f64)
+                                                                            / 1000.0
+                                                                    ))
+                                                                    .size(11.5)
+                                                                    .color(TEXT_MUTED),
+                                                                );
+                                                            },
                                                         );
+                                                        if let Some(steps) = entry.steps {
+                                                            ui.allocate_ui_with_layout(
+                                                                Vec2::new(56.0, 18.0),
+                                                                Layout::right_to_left(
+                                                                    Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{steps} 步"
+                                                                        ))
+                                                                        .size(11.5)
+                                                                        .color(TEXT_SECONDARY),
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
                                                     },
                                                 );
                                             });
@@ -1097,8 +1243,7 @@ impl PathfinderApp {
                                 );
                                 ui.label(
                                     RichText::new(format!("{} × {}", g.width, g.height))
-                                        .monospace()
-                                        .size(11.5)
+                                        .size(12.0)
                                         .color(TEXT_MUTED),
                                 );
                             } else {
@@ -1118,11 +1263,6 @@ impl PathfinderApp {
                                     self.last_path = None;
                                     self.candidate_evals.clear();
                                     self.status_notice = None;
-                                }
-                                ui.add_space(10.0);
-                                if ghost_action(ui, "重置视图").clicked() {
-                                    self.zoom = 1.0;
-                                    self.pan = Vec2::ZERO;
                                 }
                             });
                         });
@@ -1180,10 +1320,23 @@ impl PathfinderApp {
 
                         let img_w = grid.width as f32;
                         let img_h = grid.height as f32;
-                        let inner_pad = 16.0_f32;
-                        let base_scale = ((canvas_rect.width() - inner_pad * 2.0).max(64.0)
-                            / img_w)
-                            .min((canvas_rect.height() - inner_pad * 2.0).max(64.0) / img_h)
+                        // Fit default 100% camera tightly around the playable walkable bounding box
+                        // with generous breathing room so floating HUD pills never overlap the map.
+                        let (fit_min_x, fit_min_y, fit_w, fit_h) = match grid.walkable_bounds() {
+                            Some((x0, y0, x1, y1)) => (
+                                x0 as f32,
+                                y0 as f32,
+                                ((x1 - x0) + 1).max(32) as f32,
+                                ((y1 - y0) + 1).max(32) as f32,
+                            ),
+                            None => (0.0, 0.0, img_w, img_h),
+                        };
+                        let fit_center_px =
+                            Vec2::new(fit_min_x + fit_w * 0.5, fit_min_y + fit_h * 0.5);
+                        let pad_x = 44.0_f32;
+                        let pad_y = 58.0_f32;
+                        let base_scale = ((canvas_rect.width() - pad_x * 2.0).max(64.0) / fit_w)
+                            .min((canvas_rect.height() - pad_y * 2.0).max(64.0) / fit_h)
                             .max(0.05);
 
                         // Interactive zoom-control HUD bounding rect (bottom-right)
@@ -1204,7 +1357,7 @@ impl PathfinderApp {
                             let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
                             if scroll_y.abs() > 0.1 {
                                 let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
-                                let new_zoom = (self.zoom * factor).clamp(0.5, 16.0);
+                                let new_zoom = (self.zoom * factor).clamp(0.4, 16.0);
                                 if let Some(pointer) = ctx.input(|i| i.pointer.hover_pos()) {
                                     let old_scale = base_scale * self.zoom;
                                     let new_scale = base_scale * new_zoom;
@@ -1227,8 +1380,12 @@ impl PathfinderApp {
 
                         let scale = base_scale * self.zoom;
                         let display_size = Vec2::new(img_w * scale, img_h * scale);
-                        let img_rect =
-                            Rect::from_center_size(canvas_rect.center() + self.pan, display_size);
+                        let focus_screen = canvas_rect.center() + self.pan;
+                        let img_min = Pos2::new(
+                            focus_screen.x - fit_center_px.x * scale,
+                            focus_screen.y - fit_center_px.y * scale,
+                        );
+                        let img_rect = Rect::from_min_size(img_min, display_size);
 
                         let to_screen = |p: Point| -> Pos2 {
                             Pos2::new(
@@ -1249,19 +1406,13 @@ impl PathfinderApp {
                             }
                         };
 
-                        // Draw map texture + clean hairline frame around the map sheet
+                        // Draw map texture seamlessly over the architectural dot grid (no redundant inner box)
                         if let Some(tex) = &self.map_texture {
                             painter.image(
                                 tex.id(),
                                 img_rect,
                                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                 Color32::WHITE,
-                            );
-                            painter.rect_stroke(
-                                img_rect,
-                                CornerRadius::same(2),
-                                Stroke::new(1.0_f32, MAP_FRAME_STROKE),
-                                StrokeKind::Outside,
                             );
                         }
 
@@ -1359,9 +1510,59 @@ impl PathfinderApp {
                             let galley =
                                 painter.layout_no_wrap(badge, FontId::proportional(11.0), color);
                             let pad = Vec2::new(6.0, 3.0);
-                            let tag_min =
-                                pos + Vec2::new(9.0, -galley.size().y - pad.y * 2.0 - 4.0);
-                            let tag_rect = Rect::from_min_size(tag_min, galley.size() + pad * 2.0);
+                            let tag_size = galley.size() + pad * 2.0;
+
+                            // For the winning target, steer the badge away from the incoming path segment
+                            let incoming_dir = if is_winner
+                                && let Some(pr) = &self.last_path
+                                && pr.path.len() >= 2
+                            {
+                                let back_idx = pr.path.len().saturating_sub(12);
+                                let prev = to_screen(pr.path[back_idx]);
+                                (prev - pos).normalized()
+                            } else {
+                                Vec2::ZERO
+                            };
+
+                            let prefer_left = incoming_dir.x > 0.25;
+                            let prefer_below = incoming_dir.y < -0.35;
+                            let mut tag_x = if prefer_left {
+                                pos.x - tag_size.x - 12.0
+                            } else {
+                                pos.x + 12.0
+                            };
+                            let mut tag_y = if prefer_below {
+                                pos.y + 10.0
+                            } else {
+                                pos.y - tag_size.y - 8.0
+                            };
+
+                            // Flip tag if it would clip near canvas edges
+                            if tag_y < canvas_rect.min.y + 46.0 {
+                                tag_y = pos.y + 10.0;
+                            }
+                            if tag_y + tag_size.y > canvas_rect.max.y - 46.0 {
+                                tag_y = pos.y - tag_size.y - 8.0;
+                            }
+                            if tag_x < canvas_rect.min.x + 8.0 {
+                                tag_x = pos.x + 12.0;
+                            }
+                            if tag_x + tag_size.x > canvas_rect.max.x - 8.0 {
+                                tag_x = pos.x - tag_size.x - 12.0;
+                            }
+                            let tag_min = Pos2::new(
+                                tag_x.clamp(
+                                    canvas_rect.min.x + 8.0,
+                                    (canvas_rect.max.x - tag_size.x - 8.0)
+                                        .max(canvas_rect.min.x + 8.0),
+                                ),
+                                tag_y.clamp(
+                                    canvas_rect.min.y + 8.0,
+                                    (canvas_rect.max.y - tag_size.y - 8.0)
+                                        .max(canvas_rect.min.y + 8.0),
+                                ),
+                            );
+                            let tag_rect = Rect::from_min_size(tag_min, tag_size);
                             painter.rect_filled(tag_rect, CornerRadius::same(5), BG_HUD);
                             painter.rect_stroke(
                                 tag_rect,
@@ -1380,7 +1581,7 @@ impl PathfinderApp {
                             draw_pin(&painter, to_screen(ep), RED);
                         }
 
-                        // Floating top-left status notice pill (only shown when active)
+                        // Floating top-center status notice pill (keeps top-left map corner unobstructed)
                         if let Some((text, tone)) = &self.status_notice {
                             let dot = match tone {
                                 NoticeTone::Neutral => PATH_CORE,
@@ -1400,7 +1601,10 @@ impl PathfinderApp {
                             let pill_w = (galley.size().x + 32.0).min(canvas_rect.width() - 24.0);
                             let pill_h = 28.0_f32;
                             let pill_rect = Rect::from_min_size(
-                                Pos2::new(canvas_rect.min.x + 12.0, canvas_rect.min.y + 12.0),
+                                Pos2::new(
+                                    canvas_rect.center().x - pill_w * 0.5,
+                                    canvas_rect.min.y + 12.0,
+                                ),
                                 Vec2::new(pill_w, pill_h),
                             );
                             painter.rect_filled(pill_rect, CornerRadius::same(7), BG_HUD);
@@ -1425,7 +1629,7 @@ impl PathfinderApp {
                             );
                         }
 
-                        // Floating bottom-left coordinate / hint HUD pill
+                        // Floating bottom-left coordinate / hint HUD pill (each part centered on midline)
                         let hover_info = response
                             .hover_pos()
                             .filter(|_| !pointer_on_hud)
@@ -1435,64 +1639,95 @@ impl PathfinderApp {
                                 (pt, cell)
                             });
 
-                        let (hud_text, hud_dot) = match hover_info {
-                            Some((pt, 255)) => (
-                                format!("X {:>4}  Y {:>4}   ·   障碍", pt.x, pt.y),
-                                Some(TEXT_MUTED),
-                            ),
-                            Some((pt, 0)) => (
-                                format!("X {:>4}  Y {:>4}   ·   可通行", pt.x, pt.y),
-                                Some(GREEN),
-                            ),
-                            Some((pt, cost)) => (
-                                format!("X {:>4}  Y {:>4}   ·   地形代价 {cost}", pt.x, pt.y),
-                                Some(AMBER),
-                            ),
-                            None => (
-                                "左键起点 · 右键终点 · 滚轮缩放 · Shift 拖拽".to_string(),
-                                None,
-                            ),
-                        };
-
-                        let hud_font = if hover_info.is_some() {
-                            FontId::monospace(11.5)
-                        } else {
-                            FontId::proportional(11.5)
-                        };
-                        let hud_color = if hover_info.is_some() {
-                            TEXT_PRIMARY
-                        } else {
-                            TEXT_MUTED
-                        };
-                        let galley = painter.layout_no_wrap(hud_text, hud_font, hud_color);
-                        let dot_space = if hud_dot.is_some() { 14.0_f32 } else { 0.0_f32 };
-                        let pill_w = galley.size().x + dot_space + 20.0;
-                        let pill_h = 28.0_f32;
-                        let pill_rect = Rect::from_min_size(
-                            Pos2::new(canvas_rect.min.x + 12.0, canvas_rect.max.y - pill_h - 12.0),
-                            Vec2::new(pill_w, pill_h),
-                        );
-                        painter.rect_filled(pill_rect, CornerRadius::same(7), BG_HUD);
-                        painter.rect_stroke(
-                            pill_rect,
-                            CornerRadius::same(7),
-                            Stroke::new(1.0_f32, BORDER_INPUT),
-                            StrokeKind::Inside,
-                        );
-                        let mut text_x = pill_rect.min.x + 10.0;
-                        if let Some(dot_color) = hud_dot {
-                            painter.circle_filled(
-                                Pos2::new(text_x + 4.0, pill_rect.center().y),
-                                3.5_f32,
-                                dot_color,
+                        let pill_h = 30.0_f32;
+                        if let Some((pt, cell)) = hover_info {
+                            let (dot_color, state_label, state_color) = match cell {
+                                255 => (TEXT_MUTED, "障碍".to_string(), TEXT_SECONDARY),
+                                0 => (GREEN, "可通行".to_string(), GREEN),
+                                cost => (AMBER, format!("地形代价 {cost}"), AMBER),
+                            };
+                            let coord_galley = painter.layout_no_wrap(
+                                format!("X {:>4}   Y {:>4}", pt.x, pt.y),
+                                FontId::monospace(11.5),
+                                TEXT_PRIMARY,
                             );
-                            text_x += dot_space;
+                            let state_galley = painter.layout_no_wrap(
+                                state_label,
+                                FontId::proportional(11.5),
+                                state_color,
+                            );
+                            let pill_w = 12.0
+                                + 7.0
+                                + 8.0
+                                + coord_galley.size().x
+                                + 18.0
+                                + state_galley.size().x
+                                + 12.0;
+                            let pill_rect = Rect::from_min_size(
+                                Pos2::new(
+                                    canvas_rect.min.x + 12.0,
+                                    canvas_rect.max.y - pill_h - 12.0,
+                                ),
+                                Vec2::new(pill_w, pill_h),
+                            );
+                            painter.rect_filled(pill_rect, CornerRadius::same(7), BG_HUD);
+                            painter.rect_stroke(
+                                pill_rect,
+                                CornerRadius::same(7),
+                                Stroke::new(1.0_f32, BORDER_INPUT),
+                                StrokeKind::Inside,
+                            );
+                            let cy = pill_rect.center().y;
+                            let mut x = pill_rect.min.x + 12.0;
+                            painter.circle_filled(Pos2::new(x + 3.5, cy), 3.5_f32, dot_color);
+                            x += 15.0;
+                            painter.galley(
+                                Pos2::new(x, cy - coord_galley.size().y * 0.5),
+                                coord_galley.clone(),
+                                TEXT_PRIMARY,
+                            );
+                            x += coord_galley.size().x + 9.0;
+                            painter.vline(
+                                x,
+                                (cy - 6.0)..=(cy + 6.0),
+                                Stroke::new(1.0_f32, BORDER_INPUT),
+                            );
+                            x += 9.0;
+                            painter.galley(
+                                Pos2::new(x, cy - state_galley.size().y * 0.5),
+                                state_galley,
+                                state_color,
+                            );
+                        } else {
+                            let galley = painter.layout_no_wrap(
+                                "左键起点  ·  右键终点  ·  滚轮缩放  ·  Shift 拖拽".to_string(),
+                                FontId::proportional(11.5),
+                                TEXT_MUTED,
+                            );
+                            let pill_w = galley.size().x + 22.0;
+                            let pill_rect = Rect::from_min_size(
+                                Pos2::new(
+                                    canvas_rect.min.x + 12.0,
+                                    canvas_rect.max.y - pill_h - 12.0,
+                                ),
+                                Vec2::new(pill_w, pill_h),
+                            );
+                            painter.rect_filled(pill_rect, CornerRadius::same(7), BG_HUD);
+                            painter.rect_stroke(
+                                pill_rect,
+                                CornerRadius::same(7),
+                                Stroke::new(1.0_f32, BORDER_INPUT),
+                                StrokeKind::Inside,
+                            );
+                            painter.galley(
+                                Pos2::new(
+                                    pill_rect.min.x + 11.0,
+                                    pill_rect.center().y - galley.size().y * 0.5,
+                                ),
+                                galley,
+                                TEXT_MUTED,
+                            );
                         }
-                        painter.galley(
-                            Pos2::new(text_x, pill_rect.center().y - galley.size().y * 0.5),
-                            galley,
-                            hud_color,
-                        );
 
                         // Outer viewport crisp border (drawn above map edges)
                         painter.rect_stroke(
@@ -1502,7 +1737,7 @@ impl PathfinderApp {
                             StrokeKind::Inside,
                         );
 
-                        // Interactive floating zoom pill (bottom-right)
+                        // Interactive floating zoom pill (bottom-right, strictly centered vertically)
                         painter.rect_filled(zoom_hud_rect, CornerRadius::same(7), BG_HUD);
                         painter.rect_stroke(
                             zoom_hud_rect,
@@ -1510,38 +1745,36 @@ impl PathfinderApp {
                             Stroke::new(1.0_f32, BORDER_INPUT),
                             StrokeKind::Inside,
                         );
-                        ui.scope_builder(UiBuilder::new().max_rect(zoom_hud_rect), |ui| {
-                            ui.centered_and_justified(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(6.0);
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    if hud_icon_btn(ui, "−", 24.0).clicked() {
-                                        self.zoom = (self.zoom / 1.25).clamp(0.5, 16.0);
-                                    }
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(46.0, 22.0),
-                                        Layout::centered_and_justified(
-                                            egui::Direction::LeftToRight,
-                                        ),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{:.0}%", self.zoom * 100.0))
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(TEXT_PRIMARY),
-                                            );
-                                        },
-                                    );
-                                    if hud_icon_btn(ui, "+", 24.0).clicked() {
-                                        self.zoom = (self.zoom * 1.25).clamp(0.5, 16.0);
-                                    }
-                                    if hud_icon_btn(ui, "适配", 38.0).clicked() {
-                                        self.zoom = 1.0;
-                                        self.pan = Vec2::ZERO;
-                                    }
-                                });
-                            });
-                        });
+                        ui.scope_builder(
+                            UiBuilder::new()
+                                .max_rect(zoom_hud_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                            |ui| {
+                                ui.add_space(6.0);
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if hud_icon_btn(ui, "−", 24.0).clicked() {
+                                    self.zoom = (self.zoom / 1.25).clamp(0.4, 16.0);
+                                }
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(46.0, 24.0),
+                                    Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:.0}%", self.zoom * 100.0))
+                                                .size(11.5)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                    },
+                                );
+                                if hud_icon_btn(ui, "+", 24.0).clicked() {
+                                    self.zoom = (self.zoom * 1.25).clamp(0.4, 16.0);
+                                }
+                                if hud_icon_btn(ui, "适配", 38.0).clicked() {
+                                    self.zoom = 1.0;
+                                    self.pan = Vec2::ZERO;
+                                }
+                            },
+                        );
                     });
             });
     }
@@ -1763,15 +1996,31 @@ impl eframe::App for PathfinderApp {
 }
 
 fn section_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let outer_w = ui.available_width();
     egui::Frame::default()
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 11))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let inner_w = (outer_w - 24.0).max(160.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             add_contents(ui);
         });
+}
+
+fn stat_pair(ui: &mut egui::Ui, label: &str, value: u64, value_color: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(RichText::new(label).size(11.0).color(TEXT_MUTED));
+        ui.label(
+            RichText::new(value.to_string())
+                .monospace()
+                .size(11.0)
+                .color(value_color),
+        );
+    });
 }
 
 fn recessed_box(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -1789,7 +2038,13 @@ fn recessed_box(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 fn styled_singleline(text: &mut String, width: f32) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text)
         .desired_width(width)
-        .margin(Margin::symmetric(8, 5))
+        .vertical_align(Align::Center)
+        .margin(Margin::symmetric(8, 4))
+}
+
+fn status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(radius * 2.0 + 4.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), radius, color);
 }
 
 fn status_pill(ui: &mut egui::Ui, running: bool) {
@@ -1798,28 +2053,57 @@ fn status_pill(ui: &mut egui::Ui, running: bool) {
     } else {
         (BG_CARD, BORDER_SUBTLE, TEXT_MUTED, "已停止")
     };
-    egui::Frame::default()
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(RichText::new("●").color(fg).size(8.5));
-                ui.label(RichText::new(label).color(fg).size(11.5).strong());
-            });
-        });
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), fg);
+    let pad_x = 9.0_f32;
+    let dot_r = 3.5_f32;
+    let dot_gap = 6.0_f32;
+    let size = Vec2::new(
+        pad_x * 2.0 + dot_r * 2.0 + dot_gap + galley.size().x,
+        (galley.size().y + 8.0).max(22.0),
+    );
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let corner = CornerRadius::same((rect.height() * 0.5).round() as u8);
+    let p = ui.painter();
+    p.rect_filled(rect, corner, bg);
+    p.rect_stroke(
+        rect,
+        corner,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    p.circle_filled(
+        Pos2::new(rect.min.x + pad_x + dot_r, rect.center().y),
+        dot_r,
+        fg,
+    );
+    p.galley(
+        Pos2::new(
+            rect.min.x + pad_x + dot_r * 2.0 + dot_gap,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
 }
 
 fn subtle_chip(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
-    egui::Frame::default()
-        .fill(bg)
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(fg).size(11.5));
-        });
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(11.0), fg);
+    let size = Vec2::new(galley.size().x + 14.0, 20.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(5), bg);
+    p.galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
 }
 
 fn ghost_action(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -1833,13 +2117,30 @@ fn ghost_action(ui: &mut egui::Ui, label: &str) -> egui::Response {
 }
 
 fn hud_icon_btn(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.0).color(TEXT_PRIMARY))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(width, 22.0)),
-    )
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(5), BG_BTN);
+        }
+        let color = if response.hovered() {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        let galley =
+            ui.painter()
+                .layout_no_wrap(label.to_string(), FontId::proportional(11.5), color);
+        ui.painter().galley(
+            Pos2::new(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            color,
+        );
+    }
+    response
 }
 
 fn toggle_row(ui: &mut egui::Ui, label: &str, on: &mut bool) -> bool {
@@ -1991,40 +2292,75 @@ fn apply_studio_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-/// Load a native OS CJK font so Chinese UI labels and logs render cleanly on Windows, macOS, and Linux.
+/// Load a native OS CJK font and install it as the primary Proportional font so CJK, Latin,
+/// and digits share one unified baseline across Windows, macOS (including AssetsV2 PingFang), and Linux.
 fn install_system_cjk_font(ctx: &egui::Context) {
-    let candidates: &[&str] = if cfg!(target_os = "windows") {
-        &[
-            r"C:\Windows\Fonts\msyh.ttc",
-            r"C:\Windows\Fonts\msyh.ttf",
-            r"C:\Windows\Fonts\simhei.ttf",
-            r"C:\Windows\Fonts\simsun.ttc",
-        ]
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if cfg!(target_os = "windows") {
+        candidates.extend(
+            [
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\msyh.ttf",
+                r"C:\Windows\Fonts\simhei.ttf",
+                r"C:\Windows\Fonts\simsun.ttc",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        );
     } else if cfg!(target_os = "macos") {
-        &[
-            "/System/Library/Fonts/PingFang.ttc",
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
-            "/System/Library/Fonts/STHeiti Medium.ttc",
+        candidates.push(PathBuf::from("/System/Library/Fonts/PingFang.ttc"));
+        // Modern macOS (Sonoma/Sequoia/Tahoe) stores PingFang.ttc under MobileAsset Font7/Font8
+        for root in [
+            "/System/Library/AssetsV2/com_apple_MobileAsset_Font8",
+            "/System/Library/AssetsV2/com_apple_MobileAsset_Font7",
+        ] {
+            if let Ok(entries) = std::fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    let p = entry.path().join("AssetData").join("PingFang.ttc");
+                    if p.is_file() {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
+        candidates.push(PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"));
+        candidates.push(PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc"));
+        candidates.push(PathBuf::from(
             "/System/Library/Fonts/Supplemental/Songti.ttc",
-        ]
+        ));
     } else {
-        &[
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        ]
-    };
+        candidates.extend(
+            [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        );
+    }
 
-    for path_str in candidates {
-        let path = Path::new(path_str);
-        if let Ok(bytes) = std::fs::read(path) {
+    let preferred_faces: &[&str] = &[
+        "PingFang SC Regular",
+        "Microsoft YaHei",
+        "Noto Sans CJK SC",
+        "Hiragino Sans GB W3",
+        "Heiti SC Medium",
+    ];
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let face_index = find_ttc_face_index(&bytes, preferred_faces).unwrap_or(0);
+            let mut font_data = FontData::from_owned(bytes);
+            font_data.index = face_index;
+
             let mut fonts = FontDefinitions::default();
-            fonts.font_data.insert(
-                "system_cjk".to_owned(),
-                Arc::new(FontData::from_owned(bytes)),
-            );
+            fonts
+                .font_data
+                .insert("system_cjk".to_owned(), Arc::new(font_data));
             if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
-                fam.push("system_cjk".to_owned());
+                // Make native OS CJK font primary so Chinese + Latin + digits share one baseline
+                fam.insert(0, "system_cjk".to_owned());
             }
             if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
                 fam.push("system_cjk".to_owned());
@@ -2032,5 +2368,145 @@ fn install_system_cjk_font(ctx: &egui::Context) {
             ctx.set_fonts(fonts);
             return;
         }
+    }
+}
+
+/// Inspect a TrueType Collection (`.ttc`) `name` table in pure safe Rust to find the face index
+/// matching one of `preferred_names` (e.g., `PingFang SC Regular` -> face index 3).
+fn find_ttc_face_index(bytes: &[u8], preferred_names: &[&str]) -> Option<u32> {
+    if bytes.len() < 16 || &bytes[0..4] != b"ttcf" {
+        return None;
+    }
+    let num_fonts = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if num_fonts == 0 || bytes.len() < 12 + num_fonts * 4 {
+        return None;
+    }
+    let mut face_names: Vec<(u32, String)> = Vec::with_capacity(num_fonts);
+    for idx in 0..num_fonts {
+        let off_pos = 12 + idx * 4;
+        let font_off = u32::from_be_bytes([
+            bytes[off_pos],
+            bytes[off_pos + 1],
+            bytes[off_pos + 2],
+            bytes[off_pos + 3],
+        ]) as usize;
+        if let Some(full_name) = read_ttf_full_name(bytes, font_off) {
+            face_names.push((idx as u32, full_name));
+        }
+    }
+    for target in preferred_names {
+        if let Some((idx, _)) = face_names
+            .iter()
+            .find(|(_, name)| name.eq_ignore_ascii_case(target))
+        {
+            return Some(*idx);
+        }
+    }
+    for target in preferred_names {
+        if let Some((idx, _)) = face_names.iter().find(|(_, name)| {
+            name.to_ascii_lowercase()
+                .contains(&target.to_ascii_lowercase())
+        }) {
+            return Some(*idx);
+        }
+    }
+    None
+}
+
+fn read_ttf_full_name(bytes: &[u8], font_off: usize) -> Option<String> {
+    if font_off + 12 > bytes.len() {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([bytes[font_off + 4], bytes[font_off + 5]]) as usize;
+    let table_dir = font_off + 12;
+    if table_dir + num_tables * 16 > bytes.len() {
+        return None;
+    }
+    let mut name_off = None;
+    for i in 0..num_tables {
+        let rec = table_dir + i * 16;
+        if &bytes[rec..rec + 4] == b"name" {
+            let off = u32::from_be_bytes([
+                bytes[rec + 8],
+                bytes[rec + 9],
+                bytes[rec + 10],
+                bytes[rec + 11],
+            ]) as usize;
+            name_off = Some(off);
+            break;
+        }
+    }
+    let name_off = name_off?;
+    if name_off + 6 > bytes.len() {
+        return None;
+    }
+    let count = u16::from_be_bytes([bytes[name_off + 2], bytes[name_off + 3]]) as usize;
+    let str_storage =
+        name_off + u16::from_be_bytes([bytes[name_off + 4], bytes[name_off + 5]]) as usize;
+    if name_off + 6 + count * 12 > bytes.len() {
+        return None;
+    }
+    let mut fallback_mac = None;
+    for i in 0..count {
+        let rec = name_off + 6 + i * 12;
+        let platform_id = u16::from_be_bytes([bytes[rec], bytes[rec + 1]]);
+        let encoding_id = u16::from_be_bytes([bytes[rec + 2], bytes[rec + 3]]);
+        let lang_id = u16::from_be_bytes([bytes[rec + 4], bytes[rec + 5]]);
+        let name_id = u16::from_be_bytes([bytes[rec + 6], bytes[rec + 7]]);
+        let length = u16::from_be_bytes([bytes[rec + 8], bytes[rec + 9]]) as usize;
+        let offset = u16::from_be_bytes([bytes[rec + 10], bytes[rec + 11]]) as usize;
+        if name_id != 4 {
+            continue;
+        }
+        let start = str_storage.checked_add(offset)?;
+        let end = start.checked_add(length)?;
+        if end > bytes.len() {
+            continue;
+        }
+        let slice = &bytes[start..end];
+        if platform_id == 3 && encoding_id == 1 && lang_id == 0x0409 && length.is_multiple_of(2) {
+            let units: Vec<u16> = slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
+                .collect();
+            if let Ok(s) = String::from_utf16(&units) {
+                return Some(s);
+            }
+        } else if platform_id == 1 && encoding_id == 0 && lang_id == 0 && fallback_mac.is_none() {
+            fallback_mac = Some(String::from_utf8_lossy(slice).into_owned());
+        }
+    }
+    fallback_mac
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_pingfang_sc_regular_index_when_present() {
+        let mut found = None;
+        for root in [
+            "/System/Library/AssetsV2/com_apple_MobileAsset_Font8",
+            "/System/Library/AssetsV2/com_apple_MobileAsset_Font7",
+        ] {
+            if let Ok(entries) = std::fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    let p = entry.path().join("AssetData").join("PingFang.ttc");
+                    if p.is_file() {
+                        found = Some(p);
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(path) = found else {
+            return;
+        };
+        let bytes = std::fs::read(path).expect("read PingFang.ttc");
+        let idx = find_ttc_face_index(&bytes, &["PingFang SC Regular"]);
+        assert_eq!(idx, Some(3));
     }
 }
