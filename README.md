@@ -20,15 +20,17 @@
 
 ## 快速使用（下载 Release 成品）
 
-从 GitHub **Releases** 下载对应平台压缩包并解压：
-- Windows：`gridpath-server-<tag>-windows-x64.zip`
-- macOS (Apple Silicon)：`gridpath-server-<tag>-macos-arm64.tar.gz`
-- macOS (Intel)：`gridpath-server-<tag>-macos-x64.tar.gz`
+从 GitHub **Releases** 下载对应平台安装包：
+- Windows：`gridpath-server-<tag>-windows-x64.zip`（解压后双击 `gridpath-server.exe`）
+- macOS (Apple Silicon)：`gridpath-server-<tag>-macos-arm64.dmg`
+- macOS (Intel)：`gridpath-server-<tag>-macos-x64.dmg`
 
-> macOS 首次运行未签名包如遇系统拦截，请在解压目录执行一次：`xattr -dr com.apple.quarantine .`
+macOS 双击 `.dmg` 挂载后，将 `GridPath Server.app` 拖入 `Applications` 即可像原生桌面应用一样双击启动；镜像内的 `cli/` 目录同时附带 `gridpath-headless` 与 `gridpath-diff` 命令行工具。
 
-将你的地图文件（`T1.bmp`～`T6.BMP` 或 `.png` / `.dat` / `.cmap` / `.amap`）放在程序同目录或 `maps/` 子目录下，启动即可自动加载：
-- 桌面版：直接双击 `gridpath-server.exe`（Windows）或在终端运行 `./gridpath-server`（macOS）
+> macOS 首次打开未公证应用如遇系统拦截，请在终端执行一次：`xattr -dr com.apple.quarantine "/Applications/GridPath Server.app"`
+
+将你的地图文件（`T1.bmp`～`T6.BMP` 或 `.png` / `.dat` / `.cmap` / `.amap`）放在程序同目录 / `.app` 同级 `maps/` 子目录，或启动后在左侧「地图图层」中选择目录：
+- 桌面版：直接双击 `GridPath Server.app`（macOS）或 `gridpath-server.exe`（Windows）
 - 无头版：`./gridpath-headless --port 8080 --maps ./maps`
 
 ## 本地源码构建

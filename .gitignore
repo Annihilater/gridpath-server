@@ -1,5 +1,6 @@
-# Rust build artifacts
+# Rust build & release packaging artifacts
 /target/
+/dist/
 
 # Local-only reference binaries, reverse-engineering notes, and private assets
 /local_ref/
